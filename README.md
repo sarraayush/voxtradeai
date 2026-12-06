@@ -139,18 +139,3 @@ npm run dev
 4. **`/audit-log`:** Review the saved transcript, grounded sources, slippage %, and order receipt.
 
 ---
-
-## Deploying to Google Cloud Run
-
-The repository includes [Dockerfile](file:///d:/Aayush/development/voxtradeai/Dockerfile) and [.dockerignore](file:///d:/Aayush/development/voxtradeai/.dockerignore) configured for Cloud Run (`PORT=8080`, `0.0.0.0` binding, graceful `SIGTERM` handling, and metadata ADC support):
-
-```powershell
-gcloud run deploy voxtrade-ai `
-  --source . `
-  --region us-central1 `
-  --allow-unauthenticated `
-  --service-account vertex-express@gen-lang-client-0824076673.iam.gserviceaccount.com `
-  --set-env-vars "GOOGLE_GENAI_USE_VERTEXAI=true,CLOUD_PROJECT_ID=gen-lang-client-0824076673" `
-  --timeout 3600 `
-  --max-instances 1
-```
