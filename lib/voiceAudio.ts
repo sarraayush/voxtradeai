@@ -138,7 +138,14 @@ export class VoiceAudioEngine {
   private micCtx: AudioContext | null = null;
   private micStream: MediaStream | null = null;
   private micProcessor: ScriptProcessorNode | null = null;
+  private micMuteGain: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private recognition: {
+    start: () => void;
+    stop: () => void;
+    abort: () => void;
+  } | null = null;
+  private recognitionActive = false;
   private activeSources: AudioBufferSourceNode[] = [];
   private nextPlayTime = 0;
 
@@ -256,9 +263,13 @@ export class VoiceAudioEngine {
         onPcmBase64(int16ToBase64(pcm16));
       };
 
+      this.micMuteGain = this.micCtx.createGain();
+      this.micMuteGain.gain.value = 0;
+
       source.connect(this.analyser);
       this.analyser.connect(this.micProcessor);
-      this.micProcessor.connect(this.micCtx.destination);
+      this.micProcessor.connect(this.micMuteGain);
+      this.micMuteGain.connect(this.micCtx.destination);
       return true;
     } catch {
       return false;
@@ -279,11 +290,127 @@ export class VoiceAudioEngine {
     return out;
   }
 
+  startSpeechRecognition(callbacks: {
+    onSpeechStart?: () => void;
+    onFinalTranscript: (text: string) => void;
+    onError?: (err: string) => void;
+  }): boolean {
+    if (typeof window === 'undefined') return false;
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onstart: (() => void) | null;
+        onspeechstart: (() => void) | null;
+        onresult:
+          | ((evt: {
+              resultIndex: number;
+              results: ArrayLike<{
+                isFinal: boolean;
+                0: { transcript: string };
+              }>;
+            }) => void)
+          | null;
+        onerror: ((evt: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        continuous: boolean;
+        interimResults: boolean;
+        lang: string;
+        onstart: (() => void) | null;
+        onspeechstart: (() => void) | null;
+        onresult:
+          | ((evt: {
+              resultIndex: number;
+              results: ArrayLike<{
+                isFinal: boolean;
+                0: { transcript: string };
+              }>;
+            }) => void)
+          | null;
+        onerror: ((evt: { error?: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+        abort: () => void;
+      };
+    };
+    const SpeechRec = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!SpeechRec) return false;
+
+    this.stopSpeechRecognition();
+    this.recognitionActive = true;
+
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = 'en-IN';
+    rec.onspeechstart = () => {
+      callbacks.onSpeechStart?.();
+    };
+    rec.onresult = (evt) => {
+      for (let i = evt.resultIndex; i < evt.results.length; i++) {
+        const res = evt.results[i];
+        if (res.isFinal) {
+          const text = res[0]?.transcript?.trim();
+          if (text) {
+            callbacks.onFinalTranscript(text);
+          }
+        }
+      }
+    };
+    rec.onerror = (evt) => {
+      if (evt?.error && evt.error !== 'no-speech' && evt.error !== 'aborted') {
+        callbacks.onError?.(evt.error);
+      }
+    };
+    rec.onend = () => {
+      if (this.recognitionActive) {
+        try {
+          rec.start();
+        } catch {
+          // ignore restart race
+        }
+      }
+    };
+
+    try {
+      rec.start();
+      this.recognition = rec;
+      return true;
+    } catch {
+      this.recognitionActive = false;
+      return false;
+    }
+  }
+
+  stopSpeechRecognition() {
+    this.recognitionActive = false;
+    if (this.recognition) {
+      try {
+        this.recognition.abort();
+      } catch {
+        // ignore
+      }
+      this.recognition = null;
+    }
+  }
+
   stopMic() {
+    this.stopSpeechRecognition();
     if (this.micProcessor) {
       this.micProcessor.disconnect();
       this.micProcessor.onaudioprocess = null;
       this.micProcessor = null;
+    }
+    if (this.micMuteGain) {
+      this.micMuteGain.disconnect();
+      this.micMuteGain = null;
     }
     if (this.analyser) {
       this.analyser.disconnect();

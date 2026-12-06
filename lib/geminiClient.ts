@@ -1,4 +1,4 @@
-import { GoogleGenAI } from '@google/genai';
+import { createGoogleGenAIClient } from './aiFactory';
 import type {
   MarketEvent,
   NewsCitation,
@@ -30,12 +30,6 @@ export interface GeminiResponsePayload {
     pin?: string;
   };
   latencyMs: number;
-}
-
-function getApiKey(): string | null {
-  const raw = process.env.GEMINI_API_KEY?.trim();
-  if (!raw || raw === 'your_gemini_api_key_here') return null;
-  return raw;
 }
 
 function parseOrderModification(
@@ -207,7 +201,7 @@ function buildSimulatedReply(payload: GeminiRequestPayload): GeminiResponsePaylo
 export async function runGeminiGroundedQuery(
   payload: GeminiRequestPayload
 ): Promise<GeminiResponsePayload> {
-  const apiKey = getApiKey();
+  const { ai, config } = createGoogleGenAIClient();
   const sim = buildSimulatedReply(payload);
 
   // If the user is in the deterministic PIN / readback / draft-edit state machine,
@@ -220,13 +214,12 @@ export async function runGeminiGroundedQuery(
     return sim;
   }
 
-  if (!apiKey) {
+  if (!ai) {
     return sim;
   }
 
   const started = Date.now();
   try {
-    const ai = new GoogleGenAI({ apiKey });
     const { mode, event, stock, question } = payload;
 
     const prompt =
@@ -243,7 +236,7 @@ Trader question: "${question}"
 Respond concisely in 2-3 spoken sentences (max 55 words, no markdown formatting). Use Google Search grounding for recent corporate/sector context when relevant.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: config.textModel,
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
@@ -281,7 +274,10 @@ Respond concisely in 2-3 spoken sentences (max 55 words, no markdown formatting)
       latencyMs: Date.now() - started,
     };
   } catch (err) {
-    console.warn('[VoxTrade Gemini Fallback]', err);
+    const status = (err as { status?: number })?.status;
+    console.warn(
+      `[VoxTrade Gemini Fallback] ${status ? `HTTP ${status}` : 'Error'} — using simulated fallback responder.`
+    );
     return sim;
   }
 }

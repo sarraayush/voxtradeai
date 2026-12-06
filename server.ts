@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import {
-  GoogleGenAI,
+  type GoogleGenAI,
   Modality,
   Type,
   type FunctionDeclaration,
@@ -10,34 +10,38 @@ import {
 } from '@google/genai';
 import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
+import { createGoogleGenAIClient } from './lib/aiFactory';
 import { executeProtectedLimitOrder } from './lib/brokerExecutor';
+import { runGeminiGroundedQuery } from './lib/geminiClient';
 import { INITIAL_STOCKS } from './lib/mockData';
 import type { MarketEvent, SecurityConfig, Stock } from './lib/types';
 
-function loadEnvLocalFallback() {
-  const envPath = path.join(process.cwd(), '.env.local');
-  if (!fs.existsSync(envPath)) return;
-  const content = fs.readFileSync(envPath, 'utf8');
-  for (const line of content.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    let val = trimmed.slice(eqIdx + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
-    }
-    if (!process.env[key]) {
-      process.env[key] = val;
+function loadEnvFilesFallback() {
+  for (const file of ['.env.local', '.env']) {
+    const envPath = path.join(process.cwd(), file);
+    if (!fs.existsSync(envPath)) continue;
+    const content = fs.readFileSync(envPath, 'utf8');
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      let val = trimmed.slice(eqIdx + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (!process.env[key]) {
+        process.env[key] = val;
+      }
     }
   }
 }
 
-loadEnvLocalFallback();
+loadEnvFilesFallback();
 
 const dev = process.env.NODE_ENV !== 'production';
 const hostname = process.env.HOSTNAME || 'localhost';
@@ -174,23 +178,36 @@ async function main() {
         sessionStock = msg.stock;
         sessionSecurity = msg.securityConfig;
 
-        const apiKey = process.env.GEMINI_API_KEY?.trim();
-        if (!apiKey || apiKey === 'your_gemini_api_key_here') {
+        const { ai, config: aiConfig } = createGoogleGenAIClient();
+        if (!ai) {
           safeSend(ws, {
             type: 'session_ready',
             mode: 'simulated_fallback',
             latencyMs: 32,
-            reason: 'GEMINI_API_KEY not configured; using simulated fallback voice engine.',
+            reason:
+              'Gemini / Vertex AI credentials not configured; using simulated fallback voice engine.',
           });
           return;
         }
 
         const connectStart = Date.now();
+        let setupCompleted = false;
+        let fallbackSent = false;
+
+        const sendFallback = (reason: string) => {
+          liveSession = null;
+          if (fallbackSent) return;
+          fallbackSent = true;
+          safeSend(ws, {
+            type: setupCompleted ? 'fallback' : 'session_ready',
+            mode: 'simulated_fallback',
+            latencyMs: Date.now() - connectStart,
+            reason,
+          });
+        };
+
         try {
-          const ai = new GoogleGenAI({ apiKey });
-          const model =
-            process.env.GEMINI_LIVE_MODEL ||
-            'gemini-2.5-flash-native-audio-preview-09-2025';
+          const model = aiConfig.liveModel;
 
           const stockSymbol = sessionStock?.symbol || sessionEvent?.symbol || 'TATAMOTORS';
           const stockLtp = sessionStock?.ltp ?? sessionEvent?.priceAtTrigger ?? 119.5;
@@ -222,13 +239,18 @@ async function main() {
             },
             callbacks: {
               onopen: () => {
-                safeSend(ws, {
-                  type: 'session_ready',
-                  mode: 'gemini_live',
-                  latencyMs: Date.now() - connectStart,
-                });
+                // Wait for setupComplete before advertising gemini_live ready.
               },
               onmessage: async (serverMsg: LiveServerMessage) => {
+                if (serverMsg.setupComplete && !setupCompleted) {
+                  setupCompleted = true;
+                  safeSend(ws, {
+                    type: 'session_ready',
+                    mode: 'gemini_live',
+                    latencyMs: Date.now() - connectStart,
+                  });
+                }
+
                 if (serverMsg.serverContent?.interrupted) {
                   safeSend(ws, { type: 'interrupted' });
                 }
@@ -369,19 +391,30 @@ async function main() {
               },
               onerror: (err) => {
                 console.warn('[Gemini Live Session Error]', err);
-                safeSend(ws, {
-                  type: 'fallback',
-                  reason: 'Gemini Live WebSocket error; switching to simulated voice fallback.',
-                });
+                sendFallback(
+                  'Gemini Live WebSocket error; switching to simulated voice fallback.'
+                );
               },
-              onclose: () => {
-                liveSession = null;
+              onclose: (ev) => {
+                const reason =
+                  (ev as { reason?: string } | undefined)?.reason ||
+                  'Gemini Live WebSocket closed; switching to simulated voice fallback.';
+                sendFallback(reason);
               },
             },
           });
 
-          // Trigger the 15-second pre-call brief immediately
-          liveSession.sendClientContent({
+          if (!setupCompleted && !fallbackSent) {
+            setupCompleted = true;
+            safeSend(ws, {
+              type: 'session_ready',
+              mode: 'gemini_live',
+              latencyMs: Date.now() - connectStart,
+            });
+          }
+
+          // Trigger the 15-second pre-call brief immediately once setup is ready
+          liveSession?.sendClientContent({
             turns: [
               {
                 role: 'user',
@@ -396,13 +429,9 @@ async function main() {
           });
         } catch (err) {
           console.warn('[Gemini Live Connect Failed]', err);
-          safeSend(ws, {
-            type: 'session_ready',
-            mode: 'simulated_fallback',
-            latencyMs: Date.now() - connectStart,
-            reason:
-              'Could not establish Gemini Live WebSocket; using simulated fallback.',
-          });
+          sendFallback(
+            'Could not establish Gemini Live WebSocket; using simulated fallback.'
+          );
         }
       } else if (msg.type === 'audio' && liveSession) {
         liveSession.sendRealtimeInput({
@@ -411,11 +440,25 @@ async function main() {
             mimeType: 'audio/pcm;rate=16000',
           },
         });
-      } else if (msg.type === 'text' && liveSession) {
-        liveSession.sendClientContent({
-          turns: [{ role: 'user', parts: [{ text: msg.text }] }],
-          turnComplete: true,
-        });
+      } else if (msg.type === 'text') {
+        if (liveSession) {
+          liveSession.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: msg.text }] }],
+            turnComplete: true,
+          });
+        } else if (sessionEvent && sessionStock) {
+          const fallbackRes = await runGeminiGroundedQuery({
+            mode: 'qa',
+            event: sessionEvent,
+            stock: sessionStock,
+            question: msg.text,
+          });
+          safeSend(ws, {
+            type: 'transcript',
+            speaker: 'ai',
+            text: fallbackRes.reply,
+          });
+        }
       }
     });
 

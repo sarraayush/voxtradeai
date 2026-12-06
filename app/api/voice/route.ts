@@ -1,10 +1,8 @@
 import { NextResponse } from 'next/server';
+import { resolveAIConfig } from '@/lib/aiFactory';
 
 function getVoiceStatus(callId?: string) {
-  const rawGemini = process.env.GEMINI_API_KEY?.trim();
-  const geminiConfigured = Boolean(
-    rawGemini && rawGemini !== 'your_gemini_api_key_here'
-  );
+  const aiConfig = resolveAIConfig();
   const upstoxSandboxConfigured = Boolean(
     process.env.UPSTOX_SANDBOX_ACCESS_TOKEN?.trim()
   );
@@ -18,10 +16,14 @@ function getVoiceStatus(callId?: string) {
       output: 'audio/pcm;rate=24000;channels=1;format=int16',
     },
     bargeInSupported: true,
-    geminiConfigured,
+    geminiConfigured: aiConfig.configured,
+    aiProvider: aiConfig.provider,
+    aiAuthMethod: aiConfig.authMethod,
+    vertexLocation: aiConfig.location ?? null,
+    liveModel: aiConfig.liveModel,
     upstoxSandboxConfigured,
-    connectionMode: geminiConfigured ? 'gemini_live' : 'simulated_fallback',
-    estimatedLatencyMs: geminiConfigured ? 260 : 48,
+    connectionMode: aiConfig.configured ? 'gemini_live' : 'simulated_fallback',
+    estimatedLatencyMs: aiConfig.configured ? 260 : 48,
   };
 }
 

@@ -111,7 +111,13 @@ function ActiveCallWorkspace() {
 
   const audioRef = useRef<VoiceAudioEngine | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const wsLiveReadyRef = useRef(false);
   const briefPlayedRef = useRef<string | null>(null);
+  const initialCallSnapshotRef = useRef({
+    activeEvent,
+    activeStock,
+    securityConfig,
+  });
 
   const [micOn, setMicOn] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
@@ -144,12 +150,11 @@ function ActiveCallWorkspace() {
 
   // Call timer
   useEffect(() => {
-    if (!activeCallLog) return;
     const id = setInterval(() => {
       setCallSeconds((prev) => prev + 1);
     }, 1000);
     return () => clearInterval(id);
-  }, [activeCallLog]);
+  }, [activeCallLog.id]);
 
   // Waveform animation loop
   useEffect(() => {
@@ -179,29 +184,36 @@ function ActiveCallWorkspace() {
     [appendTranscript]
   );
 
-  // Connect WebSocket & play 15-second brief when call starts
+  // Connect WebSocket & play 15-second brief once per call session
   useEffect(() => {
-    if (!activeCallLog || !activeEvent) return;
-    if (briefPlayedRef.current === activeCallLog.id) return;
-    briefPlayedRef.current = activeCallLog.id;
+    const callId = activeCallLog.id;
+    const {
+      activeEvent: initialEvent,
+      activeStock: initialStock,
+      securityConfig: initialSecurity,
+    } = initialCallSnapshotRef.current;
 
     if (!audioRef.current) {
       audioRef.current = new VoiceAudioEngine();
     }
 
+    let briefTriggered = false;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws/gemini-live`);
     wsRef.current = ws;
 
     const triggerSimulatedBrief = async () => {
+      if (briefTriggered || briefPlayedRef.current === callId) return;
+      briefTriggered = true;
+      briefPlayedRef.current = callId;
       try {
         const res = await fetch('/api/gemini', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             mode: 'brief',
-            event: activeEvent,
-            stock: activeStock,
+            event: initialEvent,
+            stock: initialStock,
           }),
         });
         const data = (await res.json()) as GeminiResponsePayload;
@@ -209,7 +221,7 @@ function ActiveCallWorkspace() {
         speakAndLogAi(data.reply);
       } catch {
         speakAndLogAi(
-          `VoxTrade Co-Pilot ready for ${activeEvent.symbol} at ₹${activeEvent.priceAtTrigger.toFixed(2)}. ${activeEvent.briefSummary}`
+          `VoxTrade Co-Pilot ready for ${initialEvent.symbol} at ₹${initialEvent.priceAtTrigger.toFixed(2)}. ${initialEvent.briefSummary}`
         );
       }
     };
@@ -218,9 +230,9 @@ function ActiveCallWorkspace() {
       ws.send(
         JSON.stringify({
           type: 'start',
-          event: activeEvent,
-          stock: activeStock,
-          securityConfig,
+          event: initialEvent,
+          stock: initialStock,
+          securityConfig: initialSecurity,
         })
       );
     };
@@ -243,11 +255,13 @@ function ActiveCallWorkspace() {
 
         if (msg.type === 'session_ready') {
           const mode = msg.mode ?? 'simulated_fallback';
+          wsLiveReadyRef.current = mode === 'gemini_live';
           setCallConnectionMode(mode, msg.latencyMs);
           if (mode === 'simulated_fallback') {
             void triggerSimulatedBrief();
           }
         } else if (msg.type === 'fallback') {
+          wsLiveReadyRef.current = false;
           setCallConnectionMode('simulated_fallback');
           void triggerSimulatedBrief();
         } else if (msg.type === 'audio' && msg.data) {
@@ -293,19 +307,22 @@ function ActiveCallWorkspace() {
     };
 
     ws.onerror = () => {
+      wsLiveReadyRef.current = false;
       setCallConnectionMode('simulated_fallback');
       void triggerSimulatedBrief();
     };
 
+    ws.onclose = () => {
+      wsLiveReadyRef.current = false;
+    };
+
     return () => {
+      wsLiveReadyRef.current = false;
       ws.close();
       audioRef.current?.dispose();
     };
   }, [
-    activeCallLog,
-    activeEvent,
-    activeStock,
-    securityConfig,
+    activeCallLog.id,
     appendTranscript,
     markLastAiInterrupted,
     recordOrderOnActiveCall,
@@ -333,18 +350,47 @@ function ActiveCallWorkspace() {
       return;
     }
 
-    handleBargeIn();
     const ok = await audioRef.current.startMic((base64Pcm) => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
+      if (
+        wsLiveReadyRef.current &&
+        wsRef.current?.readyState === WebSocket.OPEN
+      ) {
         wsRef.current.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
       }
     });
-    if (ok) {
-      setMicOn(true);
-    } else {
+
+    if (!ok) {
       appendTranscript({
         speaker: 'system',
         text: 'Microphone permission unavailable; use quick-chips or typed input below.',
+      });
+      return;
+    }
+
+    if (wsLiveReadyRef.current) {
+      handleBargeIn();
+      setMicOn(true);
+      return;
+    }
+
+    // In simulated fallback mode, keep existing speech playing until user speaks,
+    // and route spoken voice transcripts via browser SpeechRecognition.
+    const srStarted = audioRef.current.startSpeechRecognition({
+      onSpeechStart: () => {
+        if (aiSpeaking) {
+          handleBargeIn();
+        }
+      },
+      onFinalTranscript: (spokenText) => {
+        void sendTextMessage(spokenText);
+      },
+    });
+
+    setMicOn(true);
+    if (!srStarted) {
+      appendTranscript({
+        speaker: 'system',
+        text: 'Mic waveform active, but browser speech-to-text is unavailable here. Use typed input or quick-chips.',
       });
     }
   };
@@ -448,6 +494,7 @@ function ActiveCallWorkspace() {
     appendTranscript({ speaker: 'user', text });
 
     if (
+      wsLiveReadyRef.current &&
       activeCallLog?.connectionMode === 'gemini_live' &&
       wsRef.current?.readyState === WebSocket.OPEN
     ) {
