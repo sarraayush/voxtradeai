@@ -32,12 +32,20 @@ export function resolveAIConfig(): ResolvedAIConfig {
   const apiKey =
     rawKey && rawKey !== 'your_gemini_api_key_here' ? rawKey : null;
 
-  const hasAdc = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
+  const hasAdcFile = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
   const project =
     process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
     process.env.CLOUD_PROJECT_ID?.trim() ||
     process.env.VERTEX_PROJECT_ID?.trim() ||
     undefined;
+
+  const isCloudRunAdc = Boolean(
+    project &&
+      (process.env.K_SERVICE ||
+        (process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true' &&
+          (!apiKey || apiKey.startsWith('AQ.'))))
+  );
+  const hasAdc = hasAdcFile || isCloudRunAdc;
 
   const explicitLoc =
     process.env.GOOGLE_CLOUD_LOCATION?.trim() ||

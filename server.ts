@@ -497,13 +497,21 @@ async function main() {
     });
   });
 
-  httpServer.listen(port, () => {
+  const listenHost = dev ? undefined : process.env.HOSTNAME || '0.0.0.0';
+  httpServer.listen(port, listenHost, () => {
     console.log(
-      `> VoxTrade AI server ready at http://${hostname}:${port} (${
+      `> VoxTrade AI server ready at http://${listenHost || hostname}:${port} (${
         dev ? 'development' : 'production'
       }) | WS: /ws/gemini-live`
     );
   });
+
+  const shutdown = () => {
+    wss.close();
+    httpServer.close(() => process.exit(0));
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 main().catch((err) => {
