@@ -17,6 +17,7 @@ import {
   Sparkles,
   Volume2,
 } from 'lucide-react';
+import Link from 'next/link';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -77,10 +78,17 @@ export default function CallExperiencePage() {
           Trigger a market shock on the Shock Simulator or launch an instant
           TATAMOTORS &lt; ₹120 demo call right here.
         </p>
-        <Button size="lg" className="mt-6" onClick={startStandaloneCall}>
-          <PhoneCall className="h-4 w-4" />
-          Start Instant Demo Call (TATAMOTORS &lt; ₹120)
-        </Button>
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+          <Button size="lg" onClick={startStandaloneCall}>
+            <PhoneCall className="h-4 w-4" />
+            Start Instant Demo Call (TATAMOTORS &lt; ₹120)
+          </Button>
+          <Link href="/audit-log">
+            <Button variant="outline" size="lg">
+              View Call Audit Log
+            </Button>
+          </Link>
+        </div>
       </div>
     );
   }
@@ -94,6 +102,7 @@ function ActiveCallWorkspace() {
   const activeEvent = useVoxTradeStore((s) => s.activeEvent)!;
   const activeCallLog = useVoxTradeStore((s) => s.activeCallLog)!;
   const appendTranscript = useVoxTradeStore((s) => s.appendTranscript);
+  const sealTranscriptTurn = useVoxTradeStore((s) => s.sealTranscriptTurn);
   const markLastAiInterrupted = useVoxTradeStore(
     (s) => s.markLastAiInterrupted
   );
@@ -121,6 +130,7 @@ function ActiveCallWorkspace() {
 
   const [micOn, setMicOn] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
+  const aiSpeakingRef = useRef(false);
   const [callSeconds, setCallSeconds] = useState(0);
   const [chatInput, setChatInput] = useState('');
   const [loadingReply, setLoadingReply] = useState(false);
@@ -177,8 +187,14 @@ function ActiveCallWorkspace() {
       appendTranscript({ speaker: 'ai', text });
       audioRef.current?.speakFallback(
         text,
-        () => setAiSpeaking(true),
-        () => setAiSpeaking(false)
+        () => {
+          aiSpeakingRef.current = true;
+          setAiSpeaking(true);
+        },
+        () => {
+          aiSpeakingRef.current = false;
+          setAiSpeaking(false);
+        }
       );
     },
     [appendTranscript]
@@ -197,13 +213,24 @@ function ActiveCallWorkspace() {
       audioRef.current = new VoiceAudioEngine();
     }
 
+    let disposed = false;
     let briefTriggered = false;
+    let wasLive = false;
+    let receivedAnyAiOutput = false;
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws/gemini-live`);
     wsRef.current = ws;
 
     const triggerSimulatedBrief = async () => {
-      if (briefTriggered || briefPlayedRef.current === callId) return;
+      if (
+        disposed ||
+        briefTriggered ||
+        wasLive ||
+        receivedAnyAiOutput ||
+        briefPlayedRef.current === callId
+      ) {
+        return;
+      }
       briefTriggered = true;
       briefPlayedRef.current = callId;
       try {
@@ -216,10 +243,12 @@ function ActiveCallWorkspace() {
             stock: initialStock,
           }),
         });
+        if (disposed || wasLive || receivedAnyAiOutput) return;
         const data = (await res.json()) as GeminiResponsePayload;
         setCallConnectionMode(data.connectionMode, data.latencyMs);
         speakAndLogAi(data.reply);
       } catch {
+        if (disposed || wasLive || receivedAnyAiOutput) return;
         speakAndLogAi(
           `VoxTrade Co-Pilot ready for ${initialEvent.symbol} at ₹${initialEvent.priceAtTrigger.toFixed(2)}. ${initialEvent.briefSummary}`
         );
@@ -227,6 +256,10 @@ function ActiveCallWorkspace() {
     };
 
     ws.onopen = () => {
+      if (disposed) {
+        ws.close();
+        return;
+      }
       ws.send(
         JSON.stringify({
           type: 'start',
@@ -238,6 +271,7 @@ function ActiveCallWorkspace() {
     };
 
     ws.onmessage = (evt) => {
+      if (disposed) return;
       try {
         const msg = JSON.parse(evt.data as string) as {
           type: string;
@@ -246,6 +280,7 @@ function ActiveCallWorkspace() {
           data?: string;
           speaker?: 'ai' | 'user';
           text?: string;
+          isChunk?: boolean;
           layer?: string;
           verified?: boolean;
           confirmed?: boolean;
@@ -255,7 +290,13 @@ function ActiveCallWorkspace() {
 
         if (msg.type === 'session_ready') {
           const mode = msg.mode ?? 'simulated_fallback';
-          wsLiveReadyRef.current = mode === 'gemini_live';
+          if (mode === 'gemini_live') {
+            wasLive = true;
+            wsLiveReadyRef.current = true;
+            briefPlayedRef.current = callId;
+          } else {
+            wsLiveReadyRef.current = false;
+          }
           setCallConnectionMode(mode, msg.latencyMs);
           if (mode === 'simulated_fallback') {
             void triggerSimulatedBrief();
@@ -263,16 +304,34 @@ function ActiveCallWorkspace() {
         } else if (msg.type === 'fallback') {
           wsLiveReadyRef.current = false;
           setCallConnectionMode('simulated_fallback');
-          void triggerSimulatedBrief();
+          if (!wasLive && !receivedAnyAiOutput) {
+            void triggerSimulatedBrief();
+          } else {
+            appendTranscript({
+              speaker: 'system',
+              text: 'Live audio stream closed; continuing in text/voice Q&A mode.',
+            });
+          }
         } else if (msg.type === 'audio' && msg.data) {
+          receivedAnyAiOutput = true;
+          aiSpeakingRef.current = true;
           setAiSpeaking(true);
           audioRef.current?.playPcm24kChunk(msg.data);
+        } else if (msg.type === 'turn_complete') {
+          sealTranscriptTurn();
+          aiSpeakingRef.current = false;
+          setAiSpeaking(false);
         } else if (msg.type === 'interrupted') {
           audioRef.current?.interruptPlayback();
+          aiSpeakingRef.current = false;
           setAiSpeaking(false);
           markLastAiInterrupted();
         } else if (msg.type === 'transcript' && msg.text && msg.speaker) {
-          appendTranscript({ speaker: msg.speaker, text: msg.text });
+          if (msg.speaker === 'ai') receivedAnyAiOutput = true;
+          appendTranscript(
+            { speaker: msg.speaker, text: msg.text },
+            Boolean(msg.isChunk)
+          );
         } else if (msg.type === 'guardrail_event') {
           if (msg.layer === 'layer1') {
             setGuardrail((g) => ({
@@ -307,9 +366,12 @@ function ActiveCallWorkspace() {
     };
 
     ws.onerror = () => {
+      if (disposed) return;
       wsLiveReadyRef.current = false;
       setCallConnectionMode('simulated_fallback');
-      void triggerSimulatedBrief();
+      if (!wasLive && !receivedAnyAiOutput) {
+        void triggerSimulatedBrief();
+      }
     };
 
     ws.onclose = () => {
@@ -317,6 +379,7 @@ function ActiveCallWorkspace() {
     };
 
     return () => {
+      disposed = true;
       wsLiveReadyRef.current = false;
       ws.close();
       audioRef.current?.dispose();
@@ -326,6 +389,7 @@ function ActiveCallWorkspace() {
     appendTranscript,
     markLastAiInterrupted,
     recordOrderOnActiveCall,
+    sealTranscriptTurn,
     setCallConnectionMode,
     speakAndLogAi,
   ]);
@@ -368,7 +432,7 @@ function ActiveCallWorkspace() {
     }
 
     if (wsLiveReadyRef.current) {
-      handleBargeIn();
+      // Gemini Live handles natural barge-in via its server-side VAD; do not cut off audio on mic toggle.
       setMicOn(true);
       return;
     }
@@ -377,12 +441,13 @@ function ActiveCallWorkspace() {
     // and route spoken voice transcripts via browser SpeechRecognition.
     const srStarted = audioRef.current.startSpeechRecognition({
       onSpeechStart: () => {
-        if (aiSpeaking) {
+        if (aiSpeakingRef.current) {
           handleBargeIn();
         }
       },
       onFinalTranscript: (spokenText) => {
-        void sendTextMessage(spokenText);
+        if (aiSpeakingRef.current) return;
+        void sendTextRef.current(spokenText);
       },
     });
 
@@ -395,6 +460,17 @@ function ActiveCallWorkspace() {
     }
   };
 
+  const notifyAiOrSpeak = useCallback(
+    (text: string) => {
+      if (wsLiveReadyRef.current) {
+        appendTranscript({ speaker: 'system', text });
+      } else {
+        speakAndLogAi(text);
+      }
+    },
+    [appendTranscript, speakAndLogAi]
+  );
+
   const handleVerifyPin = (pinToCheck?: string) => {
     const candidate = (pinToCheck ?? pinInput).trim();
     if (candidate === securityConfig.voicePin) {
@@ -404,7 +480,7 @@ function ActiveCallWorkspace() {
         pinAttempts: g.pinAttempts + 1,
         failureReason: undefined,
       }));
-      speakAndLogAi(
+      notifyAiOrSpeak(
         `Voice PIN verified. Mandatory readback: ${orderDraft.side} ${orderDraft.qty} shares of ${orderDraft.symbol} at Limit ₹${orderDraft.limitPrice.toFixed(2)}, total notional ₹${(orderDraft.qty * orderDraft.limitPrice).toFixed(2)}. Say YES or click Confirm Readback.`
       );
       return true;
@@ -416,7 +492,7 @@ function ActiveCallWorkspace() {
       pinAttempts: g.pinAttempts + 1,
       failureReason: 'Invalid 4-digit Voice PIN.',
     }));
-    speakAndLogAi('Voice PIN rejected by Layer 1 Guardrail. Please try again.');
+    notifyAiOrSpeak('Voice PIN rejected by Layer 1 Guardrail. Please try again.');
     return false;
   };
 
@@ -435,11 +511,11 @@ function ActiveCallWorkspace() {
         layer2Readback: 'rejected',
         failureReason: 'Cancelled at Layer 2 verbal readback.',
       }));
-      speakAndLogAi('Order cancelled at Layer 2 readback.');
+      notifyAiOrSpeak('Order cancelled at Layer 2 readback.');
     }
   };
 
-  const handleExecuteOrder = async () => {
+  const handleExecuteOrder = async (overrideReadbackConfirmed?: boolean) => {
     if (!activeEvent) return;
     setSubmittingOrder(true);
     setBrokerMessage(null);
@@ -460,8 +536,9 @@ function ActiveCallWorkspace() {
           pin: pinInput || (guardrail.layer1Pin === 'verified' ? securityConfig.voicePin : ''),
           expectedPin: securityConfig.voicePin,
           readbackConfirmed:
-            !securityConfig.requireVerbalReadback ||
-            guardrail.layer2Readback === 'confirmed',
+            overrideReadbackConfirmed ??
+            (!securityConfig.requireVerbalReadback ||
+              guardrail.layer2Readback === 'confirmed'),
           dailyExposureCap: securityConfig.dailyExposureCap,
           usedDailyExposure: securityConfig.usedDailyExposure,
           maxSlippagePct: securityConfig.maxSlippagePct,
@@ -477,7 +554,7 @@ function ActiveCallWorkspace() {
         recordOrderOnActiveCall(data.order);
       }
 
-      speakAndLogAi(data.message);
+      notifyAiOrSpeak(data.message);
     } catch {
       setBrokerMessage('Network error contacting /api/broker.');
     } finally {
@@ -511,6 +588,7 @@ function ActiveCallWorkspace() {
           mode: 'qa',
           event: activeEvent,
           stock: activeStock,
+          allStocks: stocks,
           question: text,
           draft: orderDraft,
           securityState: {
@@ -521,6 +599,8 @@ function ActiveCallWorkspace() {
               0,
               securityConfig.dailyExposureCap - securityConfig.usedDailyExposure
             ),
+            maxSlippagePct: securityConfig.maxSlippagePct,
+            brokerId: securityConfig.brokerId,
           },
         }),
       });
@@ -542,8 +622,8 @@ function ActiveCallWorkspace() {
         }));
       } else if (data.detectedIntent?.type === 'readback_yes') {
         setGuardrail((g) => ({ ...g, layer2Readback: 'confirmed' }));
-        speakAndLogAi(data.reply);
         setLoadingReply(false);
+        await handleExecuteOrder(true);
         return;
       } else if (data.detectedIntent?.type === 'readback_no') {
         setGuardrail((g) => ({ ...g, layer2Readback: 'rejected' }));
@@ -556,6 +636,11 @@ function ActiveCallWorkspace() {
       setLoadingReply(false);
     }
   };
+
+  const sendTextRef = useRef(sendTextMessage);
+  useEffect(() => {
+    sendTextRef.current = sendTextMessage;
+  });
 
   const remainingCap = Math.max(
     0,

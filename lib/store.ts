@@ -59,8 +59,10 @@ interface VoxTradeState {
   ) => void;
   declineIncomingCall: () => void;
   appendTranscript: (
-    entry: Omit<TranscriptEntry, 'id' | 'timestamp'>
+    entry: Omit<TranscriptEntry, 'id' | 'timestamp'>,
+    mergeWithLastSameSpeaker?: boolean
   ) => void;
+  sealTranscriptTurn: () => void;
   markLastAiInterrupted: () => void;
   setCallConnectionMode: (
     mode: 'gemini_live' | 'simulated_fallback',
@@ -411,19 +413,60 @@ export const useVoxTradeStore = create<VoxTradeState>()(
         });
       },
 
-      appendTranscript: (entry) =>
+      appendTranscript: (entry, mergeWithLastSameSpeaker = false) =>
         set((state) => {
           if (!state.activeCallLog) return state;
+          const prevList = state.activeCallLog.transcript;
+          const last = prevList[prevList.length - 1];
+
+          if (
+            mergeWithLastSameSpeaker &&
+            last &&
+            last.speaker === entry.speaker &&
+            !last.interrupted &&
+            !last.toolCall
+          ) {
+            const updatedLast: TranscriptEntry = {
+              ...last,
+              text: `${last.text}${entry.text}`,
+              timestamp: formatISTTime(),
+            };
+            return {
+              activeCallLog: {
+                ...state.activeCallLog,
+                transcript: [...prevList.slice(0, -1), updatedLast],
+              },
+            };
+          }
+
           const nextEntry: TranscriptEntry = {
             ...entry,
             id: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             timestamp: formatISTTime(),
           };
-          const updatedCall: CallLog = {
-            ...state.activeCallLog,
-            transcript: [...state.activeCallLog.transcript, nextEntry],
+          return {
+            activeCallLog: {
+              ...state.activeCallLog,
+              transcript: [...prevList, nextEntry],
+            },
           };
-          return { activeCallLog: updatedCall };
+        }),
+
+      sealTranscriptTurn: () =>
+        set((state) => {
+          if (!state.activeCallLog) return state;
+          const prevList = state.activeCallLog.transcript;
+          const last = prevList[prevList.length - 1];
+          if (!last || last.toolCall) return state;
+          return {
+            activeCallLog: {
+              ...state.activeCallLog,
+              transcript: [
+                ...prevList.slice(0, -1),
+                { ...last, toolCall: last.toolCall ?? 'turn' },
+              ],
+            },
+          };
         }),
 
       markLastAiInterrupted: () =>

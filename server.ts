@@ -10,7 +10,10 @@ import {
 } from '@google/genai';
 import next from 'next';
 import { WebSocket, WebSocketServer } from 'ws';
-import { createGoogleGenAIClient } from './lib/aiFactory';
+import {
+  createGoogleGenAIClient,
+  markUpstreamAuthRejected,
+} from './lib/aiFactory';
 import { executeProtectedLimitOrder } from './lib/brokerExecutor';
 import { runGeminiGroundedQuery } from './lib/geminiClient';
 import { INITIAL_STOCKS } from './lib/mockData';
@@ -164,6 +167,7 @@ async function main() {
     let pinVerified = false;
     let readbackConfirmed = false;
     let verifiedPin = '';
+    let wsClosed = false;
 
     ws.on('message', async (raw) => {
       let msg: ClientWsMessage;
@@ -178,7 +182,7 @@ async function main() {
         sessionStock = msg.stock;
         sessionSecurity = msg.securityConfig;
 
-        const { ai, config: aiConfig } = createGoogleGenAIClient();
+        const { ai, config: aiConfig } = createGoogleGenAIClient('live');
         if (!ai) {
           safeSend(ws, {
             type: 'session_ready',
@@ -196,7 +200,7 @@ async function main() {
 
         const sendFallback = (reason: string) => {
           liveSession = null;
-          if (fallbackSent) return;
+          if (fallbackSent || wsClosed) return;
           fallbackSent = true;
           safeSend(ws, {
             type: setupCompleted ? 'fallback' : 'session_ready',
@@ -262,6 +266,7 @@ async function main() {
                     type: 'transcript',
                     speaker: 'user',
                     text: inputText,
+                    isChunk: true,
                   });
                 }
 
@@ -272,6 +277,7 @@ async function main() {
                     type: 'transcript',
                     speaker: 'ai',
                     text: outputText,
+                    isChunk: true,
                   });
                 }
 
@@ -287,13 +293,18 @@ async function main() {
                       mimeType: part.inlineData.mimeType,
                     });
                   }
-                  if (part.text) {
+                  if (part.text && !part.thought && !outputText) {
                     safeSend(ws, {
                       type: 'transcript',
                       speaker: 'ai',
                       text: part.text,
+                      isChunk: true,
                     });
                   }
+                }
+
+                if (serverMsg.serverContent?.turnComplete) {
+                  safeSend(ws, { type: 'turn_complete' });
                 }
 
                 const calls = serverMsg.toolCall?.functionCalls ?? [];
@@ -428,24 +439,37 @@ async function main() {
             turnComplete: true,
           });
         } catch (err) {
-          console.warn('[Gemini Live Connect Failed]', err);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('1007') || msg.includes('1008') || msg.includes('PERMISSION_DENIED')) {
+            markUpstreamAuthRejected(msg.slice(0, 90));
+          } else {
+            console.warn('[VoxTrade Live Fallback]', msg);
+          }
           sendFallback(
-            'Could not establish Gemini Live WebSocket; using simulated fallback.'
+            'Gemini Live unavailable; using demo co-pilot voice engine.'
           );
         }
       } else if (msg.type === 'audio' && liveSession) {
-        liveSession.sendRealtimeInput({
-          audio: {
-            data: msg.data,
-            mimeType: 'audio/pcm;rate=16000',
-          },
-        });
+        try {
+          liveSession.sendRealtimeInput({
+            audio: {
+              data: msg.data,
+              mimeType: 'audio/pcm;rate=16000',
+            },
+          });
+        } catch {
+          // ignore send after close
+        }
       } else if (msg.type === 'text') {
         if (liveSession) {
-          liveSession.sendClientContent({
-            turns: [{ role: 'user', parts: [{ text: msg.text }] }],
-            turnComplete: true,
-          });
+          try {
+            liveSession.sendClientContent({
+              turns: [{ role: 'user', parts: [{ text: msg.text }] }],
+              turnComplete: true,
+            });
+          } catch {
+            // ignore send after close
+          }
         } else if (sessionEvent && sessionStock) {
           const fallbackRes = await runGeminiGroundedQuery({
             mode: 'qa',
@@ -463,6 +487,7 @@ async function main() {
     });
 
     ws.on('close', () => {
+      wsClosed = true;
       try {
         liveSession?.close();
       } catch {

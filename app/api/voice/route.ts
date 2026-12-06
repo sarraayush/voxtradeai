@@ -19,7 +19,7 @@ function getVoiceStatus(callId?: string) {
     geminiConfigured: aiConfig.configured,
     aiProvider: aiConfig.provider,
     aiAuthMethod: aiConfig.authMethod,
-    vertexLocation: aiConfig.location ?? null,
+    vertexLocation: aiConfig.liveLocation ?? null,
     liveModel: aiConfig.liveModel,
     upstoxSandboxConfigured,
     connectionMode: aiConfig.configured ? 'gemini_live' : 'simulated_fallback',

@@ -6,9 +6,25 @@ export interface ResolvedAIConfig {
   authMethod: 'api_key' | 'adc_service_account' | 'none';
   apiKey: string | null;
   project?: string;
-  location?: string;
+  textLocation?: string;
+  liveLocation?: string;
   textModel: string;
   liveModel: string;
+}
+
+let upstreamAuthRejectedReason: string | null = null;
+
+export function markUpstreamAuthRejected(reason: string) {
+  if (!upstreamAuthRejectedReason) {
+    upstreamAuthRejectedReason = reason;
+    console.info(
+      `[VoxTrade AI] Upstream Gemini/Vertex auth unavailable (${reason}). Running in demo co-pilot mode.`
+    );
+  }
+}
+
+export function isUpstreamAuthRejected(): boolean {
+  return upstreamAuthRejectedReason !== null;
 }
 
 export function resolveAIConfig(): ResolvedAIConfig {
@@ -19,12 +35,25 @@ export function resolveAIConfig(): ResolvedAIConfig {
   const hasAdc = Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim());
   const project =
     process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+    process.env.CLOUD_PROJECT_ID?.trim() ||
     process.env.VERTEX_PROJECT_ID?.trim() ||
     undefined;
-  const location =
+
+  const explicitLoc =
     process.env.GOOGLE_CLOUD_LOCATION?.trim() ||
+    process.env.CLOUD_LOCATION?.trim() ||
     process.env.VERTEX_LOCATION?.trim() ||
-    (project ? 'asia-south1' : undefined);
+    undefined;
+
+  const textLocation =
+    process.env.GEMINI_TEXT_LOCATION?.trim() ||
+    explicitLoc ||
+    (project ? 'global' : undefined);
+
+  const liveLocation =
+    process.env.GEMINI_LIVE_LOCATION?.trim() ||
+    explicitLoc ||
+    (project ? 'us-central1' : undefined);
 
   const isVertex =
     process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true' ||
@@ -38,13 +67,13 @@ export function resolveAIConfig(): ResolvedAIConfig {
       authMethod: 'none',
       apiKey: null,
       textModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
-      liveModel: process.env.GEMINI_LIVE_MODEL?.trim() || 'gemini-3.8-live',
+      liveModel:
+        process.env.GEMINI_LIVE_MODEL?.trim() ||
+        'gemini-live-2.5-flash-native-audio',
     };
   }
 
   if (isVertex) {
-    // Prefer ADC / Service Account OAuth2 when GOOGLE_APPLICATION_CREDENTIALS + project are set,
-    // because Vertex AI Live API (BidiGenerateContent) requires OAuth2/IAM auth.
     const useAdc = Boolean(hasAdc && project);
     return {
       configured: true,
@@ -52,9 +81,12 @@ export function resolveAIConfig(): ResolvedAIConfig {
       authMethod: useAdc ? 'adc_service_account' : 'api_key',
       apiKey: useAdc ? null : apiKey,
       project,
-      location,
+      textLocation,
+      liveLocation,
       textModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
-      liveModel: process.env.GEMINI_LIVE_MODEL?.trim() || 'gemini-3.8-live',
+      liveModel:
+        process.env.GEMINI_LIVE_MODEL?.trim() ||
+        'gemini-live-2.5-flash-native-audio',
     };
   }
 
@@ -63,26 +95,31 @@ export function resolveAIConfig(): ResolvedAIConfig {
     provider: 'gemini_developer_api',
     authMethod: 'api_key',
     apiKey,
-    textModel: process.env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
-    liveModel: process.env.GEMINI_LIVE_MODEL?.trim() || 'gemini-3.8-live',
+    textModel: process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash',
+    liveModel:
+      process.env.GEMINI_LIVE_MODEL?.trim() ||
+      'gemini-2.5-flash-native-audio-preview-09-2025',
   };
 }
 
-export function createGoogleGenAIClient(): {
+export function createGoogleGenAIClient(purpose: 'text' | 'live' = 'text'): {
   ai: GoogleGenAI | null;
   config: ResolvedAIConfig;
 } {
   const config = resolveAIConfig();
-  if (!config.configured) {
+  if (!config.configured || upstreamAuthRejectedReason) {
     return { ai: null, config };
   }
+
+  const targetLocation =
+    purpose === 'live' ? config.liveLocation : config.textLocation;
 
   const options: GoogleGenAIOptions =
     config.provider === 'vertex_ai'
       ? {
           vertexai: true,
           ...(config.project ? { project: config.project } : {}),
-          ...(config.location ? { location: config.location } : {}),
+          ...(targetLocation ? { location: targetLocation } : {}),
           ...(config.apiKey ? { apiKey: config.apiKey } : {}),
         }
       : {
